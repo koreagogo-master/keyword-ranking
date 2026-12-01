@@ -55,16 +55,20 @@ async function generateReply(
     review.text.trim() || '(리뷰 내용 없음)',
   ].filter(Boolean).join('\n');
 
-  const message = await client.messages.create({
-    model: 'claude-sonnet-4-5',
+  const body = {
+    model: 'claude-sonnet-5-5',
     max_tokens: 512,
+    thinking: { type: 'between_tools' },
+    output_config: { effort: 'low' },
     system:
       '너는 10년 차 베테랑 쇼핑몰 CS 매니저야. ' +
       '제공된 [제품명, 핵심 장점, 톤앤매너]를 바탕으로, 고객의 리뷰에 대한 맞춤형 답글을 한국어로 작성해. ' +
       '절대 로봇이나 번역기처럼 말하지 말고, 사람처럼 자연스럽고 정중하게 작성해. ' +
       '불필요한 인사말 없이 "답글 내용"만 출력해.',
     messages: [{ role: 'user', content: userPrompt }],
-  });
+  };
+
+  const message = await client.post<Anthropic.Message>('/v1/messages', { body });
 
   // 텍스트 블록만 추출 — 없거나 빈 문자열이면 실패로 처리
   const textBlock = message.content.find(b => b.type === 'text');
