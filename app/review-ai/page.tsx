@@ -1,8 +1,18 @@
 'use client';
 
-import { useState, useEffect, Suspense } from 'react';
+import { useState, useEffect, useRef, Suspense } from 'react';
 import { useRouter, useSearchParams } from 'next/navigation';
 import { useAuth } from "@/app/contexts/AuthContext";
+import {
+  MAX_PRODUCT_PRESETS,
+  chunkReviewItems,
+  hasPointInsufficientResult,
+  isPaidMemberGrade,
+  mergeReviewResults,
+  resolveAddCount,
+  resolveReviewLimit,
+  type ReviewGenerationResult,
+} from '@/app/lib/review-ai/workflow';
 import { createClient } from "@/app/utils/supabase/client";
 import SavedSearchesDrawer from "@/components/SavedSearchesDrawer";
 import AiTabs from "@/components/AiTabs";
@@ -23,13 +33,6 @@ const IconTrash = () => (
     style={{ display: 'inline-block', verticalAlign: 'middle', flexShrink: 0 }}>
     <polyline points="3 6 5 6 21 6" /><path d="M19 6l-1 14H6L5 6" />
     <path d="M10 11v6" /><path d="M14 11v6" /><path d="M9 6V4h6v2" />
-  </svg>
-);
-const IconX = () => (
-  <svg xmlns="http://www.w3.org/2000/svg" width="13" height="13" viewBox="0 0 24 24"
-    fill="none" stroke="currentColor" strokeWidth="2.5" strokeLinecap="round" strokeLinejoin="round"
-    style={{ display: 'inline-block', verticalAlign: 'middle', flexShrink: 0 }}>
-    <line x1="18" y1="6" x2="6" y2="18" /><line x1="6" y1="6" x2="18" y2="18" />
   </svg>
 );
 
@@ -60,9 +63,14 @@ interface ReviewCard {
   isNegative: boolean;
 }
 
-interface AiResult {
-  id: number;
-  text: string;
+type AiResult = ReviewGenerationResult;
+
+interface ReviewApiResponse {
+  requestId: string;
+  results: AiResult[];
+  pointInsufficient?: boolean;
+  error?: string;
+  code?: string;
 }
 
 const TONE_OPTIONS = [
@@ -74,10 +82,6 @@ const TONE_OPTIONS = [
 ] as const;
 
 type ToneId = typeof TONE_OPTIONS[number]['id'];
-
-// ── 초기값 생성 헬퍼
-const nextPresetId = 2;
-const nextCardId = 6;
 
 const createPreset = (id: number, colorIdx: number): ProductPreset =>
   ({ id, name: '', url: '', desc: '', isUrlAnalysisOn: false, colorIdx });
@@ -96,9 +100,11 @@ function ReviewAiContent() {
 
   const [isDrawerOpen, setIsDrawerOpen] = useState(false);
   const [saveToast, setSaveToast] = useState(false);
-  const { user, isLoading: authLoading } = useAuth();
+  const { user, profile, isLoading: authLoading, refreshProfile } = useAuth();
   const router = useRouter();
   const [isLoginModalOpen, setIsLoginModalOpen] = useState(false);
+  const isPaidUser = isPaidMemberGrade(profile?.grade);
+  const maxReviewCards = resolveReviewLimit(profile?.grade);
 
   useEffect(() => {
     if (authLoading) return;
@@ -112,7 +118,7 @@ function ReviewAiContent() {
     if (historyId) {
       const fetchHistoryData = async () => {
         const supabase = createClient();
-        const { data, error } = await supabase
+        const { data } = await supabase
           .from('saved_searches')
           .select('settings')
           .eq('id', historyId)
@@ -121,7 +127,8 @@ function ReviewAiContent() {
         if (data && data.settings) {
           const settings = typeof data.settings === 'string' ? JSON.parse(data.settings) : data.settings;
           if (settings.presets && Array.isArray(settings.presets)) {
-            setPresets(settings.presets);
+            const limitedPresets = settings.presets.slice(0, MAX_PRODUCT_PRESETS);
+            setPresets(limitedPresets.length > 0 ? limitedPresets : INITIAL_PRESETS);
           }
         }
       };
@@ -175,15 +182,20 @@ function ReviewAiContent() {
     // 프리셋 복원
     if (Array.isArray(raw.presets)) {
       // eslint-disable-next-line @typescript-eslint/no-explicit-any
-      const normalized = (raw.presets as any[]).map((p, idx) => ({
-        id: p.id ?? idx + 1,
-        name: p.name ?? '',
-        url: p.url ?? '',
-        desc: p.desc ?? '',
-        isUrlAnalysisOn: p.isUrlAnalysisOn ?? false,
-        colorIdx: p.colorIdx ?? idx % PRESET_COLORS.length,
-      } as ProductPreset));
+      const normalized = (raw.presets as any[])
+        .slice(0, MAX_PRODUCT_PRESETS)
+        .map((p, idx) => ({
+          id: p.id ?? idx + 1,
+          name: p.name ?? '',
+          url: p.url ?? '',
+          desc: p.desc ?? '',
+          isUrlAnalysisOn: p.isUrlAnalysisOn ?? false,
+          colorIdx: p.colorIdx ?? idx % PRESET_COLORS.length,
+        } as ProductPreset));
       setPresets(normalized.length > 0 ? normalized : INITIAL_PRESETS);
+      setResults([]);
+      setGenerationProgress({ completed: 0, total: 0 });
+      setIsGenerated(false);
     }
     // 톤앤매너 복원
     const toneIds = TONE_OPTIONS.map(t => t.id);
@@ -197,19 +209,28 @@ function ReviewAiContent() {
   };
 
   const addPreset = () => {
-    if (presets.length >= 10) return;
-    const colorIdx = presets.length % 5; // 0~4 반복
-    setPresets(prev => [...prev, createPreset(Date.now(), colorIdx)]);
+    setPresets(prev => {
+      if (prev.length >= MAX_PRODUCT_PRESETS) return prev;
+      const nextId = Math.max(0, ...prev.map(preset => preset.id)) + 1;
+      const colorIdx = prev.length % PRESET_COLORS.length;
+      return [...prev, createPreset(nextId, colorIdx)];
+    });
   };
 
   const removePreset = (id: number) => {
     if (presets.length <= 1) return;
     setPresets(prev => prev.filter(p => p.id !== id));
     setCards(prev => prev.map(c => c.presetId === id ? { ...c, presetId: null } : c));
+    setResults([]);
+    setGenerationProgress({ completed: 0, total: 0 });
+    setIsGenerated(false);
   };
 
   const updatePreset = (id: number, patch: Partial<Omit<ProductPreset, 'id' | 'colorIdx'>>) => {
     setPresets(prev => prev.map(p => p.id === id ? { ...p, ...patch } : p));
+    setResults([]);
+    setGenerationProgress({ completed: 0, total: 0 });
+    setIsGenerated(false);
   };
 
   // ── 톤앤매너 / 공통 설정
@@ -224,164 +245,373 @@ function ReviewAiContent() {
   const [allCopied, setAllCopied] = useState(false);
   const [copiedId, setCopiedId] = useState<number | null>(null);
   const [isGenerated, setIsGenerated] = useState(false);
+  const [generationProgress, setGenerationProgress] = useState({ completed: 0, total: 0 });
+  const requestTotalsRef = useRef(new Map<string, number>());
+  const generationLockRef = useRef(false);
+  const retryLockRef = useRef(new Set<number>());
 
-  const addCard = () => {
-    setCards(prev => [...prev, createCard(Date.now())]);
+  const resetGeneratedResults = () => {
+    setResults([]);
+    setGenerationProgress({ completed: 0, total: 0 });
+    setIsGenerated(false);
+  };
+
+  const handleToneChange = (tone: ToneId) => {
+    setSelectedTone(tone);
+    resetGeneratedResults();
+  };
+
+  const handleEmojiToggle = () => {
+    setIsEmojiOff(previous => !previous);
+    resetGeneratedResults();
+  };
+
+  const addCards = (requestedCount: number) => {
+    setCards(prev => {
+      const addCount = resolveAddCount(prev.length, requestedCount, maxReviewCards);
+      if (addCount === 0) return prev;
+      const nextId = Math.max(0, ...prev.map(card => card.id)) + 1;
+      const added = Array.from({ length: addCount }, (_, index) => createCard(nextId + index));
+      return [...prev, ...added];
+    });
     setIsGenerated(false);
   };
   const removeLastCard = () => {
     if (cards.length <= 1) return;
+    const removedCardId = cards[cards.length - 1]?.id;
     setCards(prev => prev.slice(0, -1));
-    setIsGenerated(false);
-  };
-  const removeCard = (id: number) => {
-    if (cards.length <= 1) return;
-    setCards(prev => prev.filter(c => c.id !== id));
+    if (removedCardId !== undefined) {
+      setResults(prev => prev.filter(result => result.id !== removedCardId));
+    }
     setIsGenerated(false);
   };
   const updateCard = (id: number, patch: Partial<Omit<ReviewCard, 'id'>>) => {
     setCards(prev => prev.map(c => c.id === id ? { ...c, ...patch } : c));
+    setResults(prev => prev.filter(result => result.id !== id));
     setIsGenerated(false);
   };
 
-  // ── 생성 핸들러 — Claude API 호출
+  const showPointChargePopup = (required = 0) => {
+    window.dispatchEvent(
+      new CustomEvent('show-point-alert', {
+        detail: { level: 0, remaining: 0, required },
+      })
+    );
+  };
+
+  const recoverStoredResults = async (
+    requestId: string,
+    waitForTerminal = false
+  ): Promise<AiResult[]> => {
+    let latestResults: AiResult[] = [];
+    const maxAttempts = waitForTerminal ? 24 : 1;
+
+    for (let attempt = 0; attempt < maxAttempts; attempt += 1) {
+      try {
+        const response = await fetch(
+          `/api/review-ai?requestId=${encodeURIComponent(requestId)}`,
+          { cache: 'no-store' }
+        );
+        if (response.ok) {
+          const data = (await response.json()) as ReviewApiResponse;
+          latestResults = Array.isArray(data.results) ? data.results : [];
+          if (!latestResults.some(result => result.status === 'processing')) {
+            return latestResults;
+          }
+        }
+      } catch {
+        // 다음 폴링에서 저장 결과나 만료 환불 상태를 다시 확인합니다.
+      }
+
+      if (attempt < maxAttempts - 1) {
+        await new Promise(resolve => setTimeout(resolve, 2_000));
+      }
+    }
+
+    return latestResults;
+  };
+
+  const sendReviewBatch = async (
+    requestId: string,
+    totalCount: number,
+    reviews: Array<{
+      id: number;
+      text: string;
+      isPhoto: boolean;
+      isNegative: boolean;
+      presetName?: string;
+      presetDesc?: string;
+    }>
+  ): Promise<ReviewApiResponse> => {
+    const response = await fetch('/api/review-ai', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        requestId,
+        totalCount,
+        tone: selectedTone,
+        isEmojiOff,
+        reviews,
+      }),
+    });
+
+    const data = (await response.json()) as ReviewApiResponse;
+    if (!response.ok) {
+      throw new Error(data.error || `HTTP 오류 ${response.status}`);
+    }
+    return data;
+  };
+
+  // ── 생성 핸들러 — 빈 입력을 제외하고 최대 5건씩 순차 요청
   const handleGenerate = async () => {
+    if (generationLockRef.current) return;
     if (!user) {
       setIsLoginModalOpen(true);
       return;
     }
-    // 텍스트가 비어있는 카드만 필터링
-    const validCards = cards.filter(c => c.text.trim() !== '');
+
+    let effectiveResults = results;
+    const processingRequestIds = [
+      ...new Set(
+        results
+          .filter(result => result.status === 'processing')
+          .map(result => result.requestId)
+      ),
+    ];
+    if (processingRequestIds.length > 0) {
+      generationLockRef.current = true;
+      try {
+        for (const activeRequestId of processingRequestIds) {
+          const recovered = await recoverStoredResults(activeRequestId, true);
+          effectiveResults = mergeReviewResults(effectiveResults, recovered);
+        }
+        setResults(effectiveResults);
+      } finally {
+        generationLockRef.current = false;
+      }
+
+      if (effectiveResults.some(result => result.status === 'processing')) {
+        alert('이전 요청의 처리 상태가 아직 확정되지 않았습니다. 잠시 후 다시 시도해 주세요.');
+        return;
+      }
+    }
+
+    const validCards = cards.filter(card => card.text.trim() !== '');
     if (validCards.length === 0) {
       alert('답글을 생성할 리뷰를 입력해주세요.');
       return;
     }
-
-    // 유효성 검사: 리뷰에 해당하는 제품명 미선택 확인
-    const isPresetMissing = validCards.some(c => {
-      if (c.presetId === null) return true;
-      const preset = presets.find(p => p.id === c.presetId);
-      return !preset || preset.name.trim() === '';
-    });
-
-    if (isPresetMissing) {
-      alert("리뷰에 해당하는 제품명을 선택해 주세요.");
+    if (validCards.length > maxReviewCards) {
+      alert(`현재 회원 등급은 리뷰를 최대 ${maxReviewCards}개까지 생성할 수 있습니다.`);
+      return;
+    }
+    if (
+      processingRequestIds.length > 0 &&
+      validCards.every(card =>
+        effectiveResults.some(
+          result => result.id === card.id && result.status === 'succeeded'
+        )
+      )
+    ) {
+      setGenerationProgress({ completed: validCards.length, total: validCards.length });
+      setIsGenerated(true);
+      await refreshProfile?.();
       return;
     }
 
+    const isPresetMissing = validCards.some(card => {
+      if (card.presetId === null) return true;
+      const preset = presets.find(item => item.id === card.presetId);
+      return !preset || preset.name.trim() === '';
+    });
+    if (isPresetMissing) {
+      alert('리뷰에 해당하는 제품명을 선택해 주세요.');
+      return;
+    }
+
+    const presetMap = new Map(
+      presets.map(preset => [
+        preset.id,
+        {
+          name: preset.name.trim() || `제품 ${preset.id}`,
+          desc: preset.desc.trim(),
+        },
+      ])
+    );
+    const validReviews = validCards.map(card => ({
+      id: card.id,
+      text: card.text,
+      isPhoto: card.isPhoto,
+      isNegative: card.isNegative,
+      presetName:
+        card.presetId !== null ? (presetMap.get(card.presetId)?.name ?? undefined) : undefined,
+      presetDesc:
+        card.presetId !== null ? (presetMap.get(card.presetId)?.desc ?? undefined) : undefined,
+    }));
+
+    const succeededIds = new Set(
+      effectiveResults
+        .filter(result => result.status === 'succeeded')
+        .map(result => result.id)
+    );
+    const isPartialResume =
+      succeededIds.size > 0 && succeededIds.size < validReviews.length;
+    const reviewsForRun = isPartialResume
+      ? validReviews.filter(review => !succeededIds.has(review.id))
+      : validReviews;
+
+    const requestId = crypto.randomUUID();
+    requestTotalsRef.current.set(requestId, validReviews.length);
+    const batches = chunkReviewItems(reviewsForRun);
+
+    generationLockRef.current = true;
     setIsLoading(true);
-    setResults([]);
+    setIsGenerated(false);
+    if (isPartialResume) {
+      setResults(effectiveResults.filter(result => result.status === 'succeeded'));
+    } else {
+      setResults([]);
+    }
+    setGenerationProgress({
+      completed: isPartialResume ? succeededIds.size : 0,
+      total: validReviews.length,
+    });
+
+    let completed = isPartialResume ? succeededIds.size : 0;
+    let stoppedForPoints = false;
+    let waitedForProcessing = false;
 
     try {
-      // 제품명/핵심 장점: 프리셋에서 선택된 값 포함
-      const presetMap = new Map(presets.map(p => [p.id, { name: p.name.trim() || `제품 ${p.id}`, desc: p.desc.trim() }]));
-
-      const validReviews = validCards.map(c => ({
-        id: c.id,
-        text: c.text,
-        isPhoto: c.isPhoto,
-        isNegative: c.isNegative,
-        presetName: c.presetId !== null ? (presetMap.get(c.presetId)?.name ?? undefined) : undefined,
-        presetDesc: c.presetId !== null ? (presetMap.get(c.presetId)?.desc ?? undefined) : undefined,
-      }));
-
-      const res = await fetch('/api/review-ai', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({
-          tone: selectedTone,
-          isEmojiOff,
-          reviews: validReviews,
-        }),
-      });
-
-      if (!res.ok) {
-        const { error } = await res.json();
-        if (error === '포인트가 부족합니다.') {
-          alert('포인트가 부족합니다.');
-          return;
+      for (const batch of batches) {
+        const data = await sendReviewBatch(requestId, validReviews.length, batch);
+        let batchResults = Array.isArray(data.results) ? data.results : [];
+        if (batchResults.some(result => result.status === 'processing')) {
+          waitedForProcessing = true;
+          const recovered = await recoverStoredResults(requestId, true);
+          const recoveredById = new Map(recovered.map(result => [result.id, result]));
+          batchResults = batchResults.map(
+            result => recoveredById.get(result.id) ?? result
+          );
         }
-        throw new Error(error || `HTTP 오류 ${res.status}`);
+        const visibleResults = batchResults.filter(
+          result => result.status !== 'point_insufficient'
+        );
+
+        setResults(previous => mergeReviewResults(previous, visibleResults));
+        completed += batchResults.filter(
+          result => result.status === 'succeeded' || result.status === 'failed'
+        ).length;
+        setGenerationProgress({
+          completed: Math.min(completed, validReviews.length),
+          total: validReviews.length,
+        });
+
+        if (data.pointInsufficient || hasPointInsufficientResult(batchResults)) {
+          const required =
+            batchResults.find(result => result.status === 'point_insufficient')?.required ?? 0;
+          showPointChargePopup(required);
+          stoppedForPoints = true;
+          break;
+        }
+
+        if (batchResults.some(result => result.status === 'processing')) {
+          throw new Error('일부 답글의 처리 상태가 확정되지 않았습니다. 잠시 후 개별 재생성해 주세요.');
+        }
       }
 
-      const { results: apiResults } = await res.json();
-      setResults(prev => {
-        const next = [...prev];
-        apiResults.forEach((apiRes: AiResult) => {
-          const existingIdx = next.findIndex(r => r.id === apiRes.id);
-          if (existingIdx >= 0) next[existingIdx] = apiRes;
-          else next.push(apiRes);
-        });
-        return next;
-      });
-      setIsGenerated(true);
-    } catch (err: unknown) {
-      const msg = err instanceof Error ? err.message : '알 수 없는 오류';
-      alert(`답글 생성 중 오류가 발생했습니다:\n${msg}`);
+      setIsGenerated(!stoppedForPoints && completed >= validReviews.length);
+    } catch (error) {
+      const recovered = await recoverStoredResults(requestId, !waitedForProcessing);
+      if (recovered.length > 0) {
+        setResults(previous => mergeReviewResults(previous, recovered));
+      }
+      const message = error instanceof Error ? error.message : '알 수 없는 오류';
+      alert(
+        `답글 생성이 중단되었습니다. 완료된 답글은 유지됩니다.\n${message}`
+      );
     } finally {
-      setIsLoading(false);
+      try {
+        await refreshProfile?.();
+      } finally {
+        setIsLoading(false);
+        generationLockRef.current = false;
+      }
     }
   };
 
-  // ── 단건 재생성 핸들러 (isRetry: true — 포인트 미차감)
+  // ── 실패 건 단건 재생성 — 다시 차감하되 실패하면 같은 건을 즉시 환불
   const handleRetry = async (cardId: number) => {
-    const card = cards.find(c => c.id === cardId);
+    if (retryLockRef.current.has(cardId)) return;
+    const card = cards.find(item => item.id === cardId);
     if (!card || card.text.trim() === '') return;
 
-    const preset = card.presetId !== null ? presets.find(p => p.id === card.presetId) : null;
+    const previousResult = results.find(result => result.id === cardId);
+    const requestId = previousResult?.requestId ?? crypto.randomUUID();
+    const totalCount = requestTotalsRef.current.get(requestId) ?? 1;
+    requestTotalsRef.current.set(requestId, totalCount);
+    const preset =
+      card.presetId !== null ? presets.find(item => item.id === card.presetId) : null;
 
-    setRetryingIds(prev => new Set(prev).add(cardId));
+    retryLockRef.current.add(cardId);
+    setRetryingIds(previous => new Set(previous).add(cardId));
 
     try {
-      const res = await fetch('/api/review-ai', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({
-          tone: selectedTone,
-          isEmojiOff,
-          isRetry: true,
-          reviews: [{
-            id: card.id,
-            text: card.text,
-            isPhoto: card.isPhoto,
-            isNegative: card.isNegative,
-            presetName: preset ? (preset.name.trim() || `제품 ${preset.id}`) : undefined,
-            presetDesc: preset ? preset.desc.trim() : undefined,
-          }],
-        }),
-      });
+      const data = await sendReviewBatch(requestId, totalCount, [
+        {
+          id: card.id,
+          text: card.text,
+          isPhoto: card.isPhoto,
+          isNegative: card.isNegative,
+          presetName: preset ? preset.name.trim() || `제품 ${preset.id}` : undefined,
+          presetDesc: preset ? preset.desc.trim() : undefined,
+        },
+      ]);
+      let apiResults = Array.isArray(data.results) ? data.results : [];
 
-      if (!res.ok) {
-        const { error } = await res.json();
-        throw new Error(error || `HTTP 오류 ${res.status}`);
+      if (data.pointInsufficient || hasPointInsufficientResult(apiResults)) {
+        const required =
+          apiResults.find(result => result.status === 'point_insufficient')?.required ?? 0;
+        showPointChargePopup(required);
+        return;
       }
 
-      const { results: apiResults } = await res.json();
-      setResults(prev => {
-        const next = [...prev];
-        apiResults.forEach((apiRes: AiResult) => {
-          const existingIdx = next.findIndex(r => r.id === apiRes.id);
-          if (existingIdx >= 0) next[existingIdx] = apiRes;
-          else next.push(apiRes);
-        });
-        return next;
-      });
-    } catch (err: unknown) {
-      const msg = err instanceof Error ? err.message : '알 수 없는 오류';
-      alert(`답글 재생성 중 오류가 발생했습니다:\n${msg}`);
+      if (apiResults.some(result => result.status === 'processing')) {
+        const recovered = await recoverStoredResults(requestId, true);
+        const recoveredById = new Map(recovered.map(result => [result.id, result]));
+        apiResults = apiResults.map(result => recoveredById.get(result.id) ?? result);
+      }
+
+      setResults(previous => mergeReviewResults(previous, apiResults));
+      if (apiResults.some(result => result.status === 'processing')) {
+        alert('재생성 상태가 아직 확정되지 않았습니다. 잠시 후 다시 시도해 주세요.');
+      }
+    } catch (error) {
+      const recovered = await recoverStoredResults(requestId, true);
+      if (recovered.length > 0) {
+        setResults(previous => mergeReviewResults(previous, recovered));
+      }
+      const message = error instanceof Error ? error.message : '알 수 없는 오류';
+      alert(`답글 재생성 중 오류가 발생했습니다:\n${message}`);
     } finally {
-      setRetryingIds(prev => {
-        const next = new Set(prev);
-        next.delete(cardId);
-        return next;
-      });
+      try {
+        await refreshProfile?.();
+      } finally {
+        retryLockRef.current.delete(cardId);
+        setRetryingIds(previous => {
+          const next = new Set(previous);
+          next.delete(cardId);
+          return next;
+        });
+      }
     }
   };
 
   // ── 복사
   const copyAll = () => {
-    const validCards = cards.filter(c => c.text.trim() !== '');
-    const lines = validCards.map((card, i) => {
+    const validCards = cards
+      .map((card, index) => ({ card, displayNumber: index + 1 }))
+      .filter(({ card }) => card.text.trim() !== '');
+    const lines = validCards.map(({ card, displayNumber }) => {
       const preset = card.presetId !== null ? presets.find(p => p.id === card.presetId) : null;
       const productName = preset
         ? (preset.name.trim() || `제품 ${preset.id}`)
@@ -391,7 +621,7 @@ function ReviewAiContent() {
       const replyLine = (!resultText || isError)
         ? '--> "답변 생성 실패 또는 미생성"'
         : `--> "${resultText}"`;
-      return `#${i + 1} [${productName}]\n"${card.text}"\n${replyLine}`;
+      return `#${displayNumber} [${productName}]\n"${card.text}"\n${replyLine}`;
     });
     navigator.clipboard.writeText(lines.join('\n\n')).then(() => {
       setAllCopied(true);
@@ -415,7 +645,7 @@ function ReviewAiContent() {
   const presetLabel = (p: ProductPreset) =>
     p.name.trim() ? p.name.trim() : `제품 ${p.id}`;
 
-  const resultMap = new Map(results.map(r => [r.id, r.text]));
+  const resultMap = new Map(results.map(result => [result.id, result]));
   const validCardsCount = cards.filter(c => c.text.trim() !== '').length;
 
   return (
@@ -506,7 +736,9 @@ function ReviewAiContent() {
               {/* 프리셋 목록 */}
               {/* 프리셋 목록 */}
               <div className="mb-5">
-                <label className="block !text-sm font-bold !text-gray-600 mb-1.5">제품 프리셋 (최대 10개)</label>
+                <label className="block !text-sm font-bold !text-gray-600 mb-1.5">
+                  제품 프리셋 (최대 {MAX_PRODUCT_PRESETS}개)
+                </label>
                 <div className="flex flex-wrap items-center gap-3">
                   {presets.map((p) => {
                     const color = PRESET_COLORS[p.colorIdx];
@@ -517,6 +749,7 @@ function ReviewAiContent() {
                           type="text"
                           value={p.name}
                           onChange={e => updatePreset(p.id, { name: e.target.value })}
+                          disabled={isLoading}
                           placeholder="제품명 입력"
                           spellCheck={false}
                           autoCorrect="off"
@@ -529,6 +762,7 @@ function ReviewAiContent() {
                           <button
                             id={`remove-preset-${p.id}`}
                             onClick={() => removePreset(p.id)}
+                            disabled={isLoading}
                             className="absolute right-2 top-1/2 -translate-y-1/2 flex items-center justify-center rounded-sm
                                        !text-gray-400 hover:text-red-500 transition-colors bg-transparent"
                             title="삭제"
@@ -541,16 +775,17 @@ function ReviewAiContent() {
                   })}
                   
                   {/* 제품 추가 버튼 (인라인 배치) */}
-                  {presets.length < 10 && (
+                  {presets.length < MAX_PRODUCT_PRESETS && (
                     <button
                       id="add-preset-btn"
                       onClick={addPreset}
+                      disabled={isLoading}
                       className="flex items-center justify-center gap-1.5 px-3 h-[38px] !text-xs font-bold border border-dashed
                                  rounded-sm transition-all shadow-sm shrink-0 border-gray-300 !text-gray-600 
                                  hover:border-[#5244e8] hover:!text-[#5244e8] hover:bg-blue-50 !bg-white"
                     >
                       <IconPlus />
-                      제품 추가 ({presets.length}/10)
+                      제품 추가 ({presets.length}/{MAX_PRODUCT_PRESETS})
                     </button>
                   )}
                 </div>
@@ -569,7 +804,8 @@ function ReviewAiContent() {
                         <button
                           key={t.id}
                           id={`tone-${t.id}`}
-                          onClick={() => setSelectedTone(t.id)}
+                          onClick={() => handleToneChange(t.id)}
+                          disabled={isLoading}
                           className={`flex-1 !text-center py-2 h-[38px] rounded-sm !text-sm font-bold transition-all border
                             ${selectedTone === t.id
                               ? 'bg-[#5244e8] border-[#5244e8] !text-white shadow-sm'
@@ -590,7 +826,8 @@ function ReviewAiContent() {
                     <label className="block !text-sm font-bold !text-gray-600 mb-1.5">이모지 (유/무)</label>
                     <button
                       id="toggle-emoji-off"
-                      onClick={() => setIsEmojiOff(prev => !prev)}
+                      onClick={handleEmojiToggle}
+                      disabled={isLoading}
                       className={`w-[120px] !text-center h-[38px] rounded-sm !text-sm font-bold transition-all border
                         ${isEmojiOff
                           ? 'bg-red-50 border-red-400 !text-red-600 shadow-sm'
@@ -611,7 +848,12 @@ function ReviewAiContent() {
               <div className="flex items-center justify-between">
                 <h2 className="!text-sm font-bold !text-gray-700">
                   고객 리뷰 입력
-                  <span className="ml-2 !text-xs font-normal !text-slate-400">{cards.length}개</span>
+                  <span className="ml-2 !text-xs font-normal !text-slate-400">
+                    {cards.length}/{maxReviewCards}개
+                  </span>
+                  {isPaidUser && (
+                    <span className="ml-2 !text-[11px] font-bold !text-[#4F46E5]">유료회원</span>
+                  )}
                 </h2>
               </div>
               <div className="flex items-center justify-between">
@@ -625,8 +867,10 @@ function ReviewAiContent() {
             <div className="flex flex-col gap-3">
               {cards.map((card, idx) => {
                 const color = getColor(card.presetId);
-                const resultText = resultMap.get(card.id) ?? '';
+                const result = resultMap.get(card.id);
+                const resultText = result?.text ?? '';
                 const isError = resultText.startsWith('[오류]');
+                const isProcessing = result?.status === 'processing';
                 const isCopied = copiedId === card.id;
                 const isRetrying = retryingIds.has(card.id);
 
@@ -655,6 +899,7 @@ function ReviewAiContent() {
                         <select
                           id={`card-preset-${card.id}`}
                           value={card.presetId ?? ''}
+                          disabled={isLoading}
                           onChange={e =>
                             updateCard(card.id, {
                               presetId: e.target.value ? Number(e.target.value) : null,
@@ -675,6 +920,7 @@ function ReviewAiContent() {
                         <button
                           id={`photo-btn-${card.id}`}
                           onClick={() => updateCard(card.id, { isPhoto: !card.isPhoto })}
+                          disabled={isLoading}
                           className={`px-2 py-1 h-[30px] rounded-sm border !text-xs transition-all shrink-0
                             ${card.isPhoto
                               ? 'border-[#5244e8] !text-[#5244e8] font-bold bg-blue-50'
@@ -686,6 +932,7 @@ function ReviewAiContent() {
                         <button
                           id={`negative-btn-${card.id}`}
                           onClick={() => updateCard(card.id, { isNegative: !card.isNegative })}
+                          disabled={isLoading}
                           className={`px-2 py-1 h-[30px] rounded-sm border !text-xs transition-all shrink-0
                             ${card.isNegative
                               ? 'border-red-400 !text-red-500 font-bold bg-red-50'
@@ -702,8 +949,10 @@ function ReviewAiContent() {
                         id={`review-text-${card.id}`}
                         value={card.text}
                         onChange={e => updateCard(card.id, { text: e.target.value })}
+                        disabled={isLoading}
                         placeholder="고객 리뷰 원문을 붙여넣어 주세요..."
                         rows={2}
+                        maxLength={5000}
                         spellCheck={false}
                         autoCorrect="off"
                         autoCapitalize="off"
@@ -766,7 +1015,7 @@ function ReviewAiContent() {
                           <button
                             id={`retry-btn-${card.id}`}
                             onClick={() => handleRetry(card.id)}
-                            disabled={isRetrying}
+                            disabled={isRetrying || isLoading}
                             className={`w-full py-2 rounded-sm border !text-xs font-bold transition-all flex items-center justify-center gap-1.5
                               ${isRetrying
                                 ? 'bg-gray-100 border-gray-200 !text-gray-400 cursor-not-allowed'
@@ -788,14 +1037,16 @@ function ReviewAiContent() {
                                   <path d="M1 4v6h6"/><path d="M23 20v-6h-6"/>
                                   <path d="M20.49 9A9 9 0 0 0 5.64 5.64L1 10m22 4l-4.64 4.36A9 9 0 0 1 3.51 15"/>
                                 </svg>
-                                이 답글 다시 생성 (포인트 미차감)
+                                이 답글 다시 생성
                               </>
                             )}
                           </button>
                         </div>
                       ) : (
                         <p className="!text-sm !text-gray-700 leading-relaxed whitespace-pre-wrap flex-1 min-h-[40px]">
-                          {resultText ? resultText : (
+                          {isProcessing ? (
+                            <span className="!text-[#5244e8] font-bold">서버에서 처리 상태를 확인하는 중입니다...</span>
+                          ) : resultText ? resultText : (
                             <span className="!text-gray-300 italic">생성 버튼을 눌러 답글을 생성해 주세요.</span>
                           )}
                         </p>
@@ -812,22 +1063,38 @@ function ReviewAiContent() {
               <div className="flex gap-2">
                 <button
                   id="add-card-btn"
-                  onClick={addCard}
-                  disabled={cards.length >= 10}
+                  onClick={() => addCards(1)}
+                  disabled={cards.length >= maxReviewCards || isLoading}
                   className={`flex-1 py-3 rounded-sm border border-dashed !text-sm font-bold flex items-center justify-center gap-2 transition-all
-                    ${cards.length >= 10
+                    ${cards.length >= maxReviewCards || isLoading
                       ? '!bg-gray-50 border-gray-200 !text-gray-300 cursor-not-allowed'
                       : '!bg-gray-100 border-gray-300 !text-gray-700 hover:border-[#5244e8] hover:!text-[#5244e8] hover:!bg-gray-200'
                     }`}
                 >
                   <IconPlus />
-                  {cards.length >= 10 ? `리뷰 추가 (10/10)` : '리뷰 추가'}
+                  리뷰추가
                 </button>
+                {isPaidUser && (
+                  <button
+                    id="add-five-cards-btn"
+                    onClick={() => addCards(5)}
+                    disabled={cards.length >= maxReviewCards || isLoading}
+                    className={`flex-1 py-3 rounded-sm border border-dashed !text-sm font-bold flex items-center justify-center gap-2 transition-all
+                      ${cards.length >= maxReviewCards || isLoading
+                        ? '!bg-gray-50 border-gray-200 !text-gray-300 cursor-not-allowed'
+                        : '!bg-indigo-50 border-indigo-200 !text-[#4F46E5] hover:border-[#4F46E5] hover:!bg-indigo-100'
+                      }`}
+                  >
+                    <IconPlus />
+                    리뷰추가 5ea
+                  </button>
+                )}
                 {cards.length > 1 && (
                   <button
                     id="remove-last-card-btn"
                     onClick={removeLastCard}
-                    className="flex-1 py-3 rounded-sm border border-dashed border-gray-300 !text-gray-700 !text-sm font-bold flex items-center justify-center gap-2 hover:border-red-400 hover:!text-red-500 hover:!bg-gray-200 transition-all !bg-gray-100"
+                    disabled={isLoading}
+                    className="flex-1 py-3 rounded-sm border border-dashed border-gray-300 !text-gray-700 !text-sm font-bold flex items-center justify-center gap-2 hover:border-red-400 hover:!text-red-500 hover:!bg-gray-200 transition-all !bg-gray-100 disabled:opacity-50 disabled:cursor-not-allowed"
                   >
                     <IconTrash />
                     리뷰 삭제
@@ -855,6 +1122,28 @@ function ReviewAiContent() {
               </div>
             </div>
 
+            {generationProgress.total > 0 && (
+              <div className="w-2/3 max-w-md mx-auto mb-4">
+                <div className="flex items-center justify-between mb-1.5">
+                  <span className="text-[12px] font-bold text-slate-500">전체 진행 상황</span>
+                  <span className="text-[12px] font-bold text-[#4F46E5]">
+                    {generationProgress.completed}/{generationProgress.total}
+                  </span>
+                </div>
+                <div className="h-2 overflow-hidden rounded-full bg-slate-200">
+                  <div
+                    className="h-full bg-[#4F46E5] transition-[width] duration-300"
+                    style={{
+                      width: `${Math.min(
+                        100,
+                        (generationProgress.completed / generationProgress.total) * 100
+                      )}%`,
+                    }}
+                  />
+                </div>
+              </div>
+            )}
+
             {/* ── AI 생성 버튼 */}
             <div className="flex justify-center mb-8">
               <button
@@ -877,7 +1166,7 @@ function ReviewAiContent() {
                         stroke="currentColor" strokeWidth="4" />
                       <path className="opacity-75" fill="currentColor" d="M4 12a8 8 0 018-8v8z" />
                     </svg>
-                    AI 답글 생성 중...
+                    AI 답글 생성 중... ({generationProgress.completed}/{generationProgress.total})
                   </>
                 ) : isGenerated ? (
                   '답글 생성 완료'

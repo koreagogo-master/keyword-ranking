@@ -104,9 +104,14 @@ export default function Header() {
           ) : user ? (
             <>
               {profile?.role?.toLowerCase() === 'admin' && (
-                <Link href="/admin" className="flex items-center justify-center bg-gray-800 hover:bg-black text-white px-3 h-9 rounded-lg text-[12px] font-bold transition shadow-sm">
-                  관리자
-                </Link>
+                <>
+                  <Link href="/review-migration" className="flex items-center justify-center bg-[#4F46E5] hover:bg-indigo-700 text-white px-3 h-9 rounded-lg text-[12px] font-bold transition shadow-sm">
+                    Review
+                  </Link>
+                  <Link href="/admin" className="flex items-center justify-center bg-gray-800 hover:bg-black text-white px-3 h-9 rounded-lg text-[12px] font-bold transition shadow-sm">
+                    관리자
+                  </Link>
+                </>
               )}
 
               <div className="flex items-center gap-1.5">

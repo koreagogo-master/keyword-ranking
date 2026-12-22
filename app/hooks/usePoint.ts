@@ -3,33 +3,16 @@
 
 import { useRouter, usePathname } from 'next/navigation';
 import { createClient } from '@/app/utils/supabase/client';
+import {
+  PAID_ONLY_PAGE_TYPES,
+  POINT_PAGE_TYPE_BY_PATH,
+} from '@/app/lib/points/deductionPolicy';
 
-const PATH_TO_PAGE_TYPE: Record<string, string> = {
-  '/analysis': 'ANALYSIS',
-  '/search-structure': 'SEARCH_STRUCTURE',
-  '/related-fast': 'RELATED',
-  '/blog-rank-b': 'BLOG',
-  '/index-check': 'INDEX_CHECK',
-  '/kin-rank': 'JISIKIN',
-  '/blog-rank': 'TOTAL',
-  '/google-analysis': 'GOOGLE',
-  '/youtube-trend': 'YOUTUBE',
-  '/shopping-insight': 'SHOPPING',
-  '/shopping-rank': 'SHOPPING_RANK',
-  '/seo-title': 'SEO_TITLE',
-  '/seo-check': 'SEO_CHECK',
-  '/ai-blog': 'AI_BLOG',
-  '/ai-press': 'AI_PRESS',
-  '/review-ai': 'REVIEW_AI',
-  '/keyword-volume': 'KEYWORD_VOLUME',
-  '/place-rank': 'PLACE_RANK',
-  '/post-xray': 'POST_XRAY',
-  '/ai-insight': 'AI_INSIGHT',
-};
-
-// 무료 횟수를 절대 쓸 수 없는 유료 전용 기능 목록
-const PAID_ONLY_PAGES = ['AI_BLOG', 'AI_PRESS', 'POST_XRAY', 'AI_INSIGHT'];
-
+interface DeductionResult {
+  success?: boolean;
+  required?: number;
+  error?: string;
+}
 
 export const usePoint = () => {
   const router = useRouter();
@@ -37,7 +20,8 @@ export const usePoint = () => {
   const supabase = createClient();
 
   const deductPoints = async (userId: string | undefined, fallbackPoints: number, itemCount: number = 1, keyword: string = "") => {
-    const pageType = PATH_TO_PAGE_TYPE[pathname];
+    const pageType = POINT_PAGE_TYPE_BY_PATH[pathname];
+    let freeCountExhausted = false;
 
     if (!pageType) {
        console.error("포인트 정책 맵핑이 누락된 페이지입니다:", pathname);
@@ -49,7 +33,7 @@ export const usePoint = () => {
     // ====================================================================
     if (!userId) {
       // ⚠️ 유료 전용 기능은 비로그인 시 즉시 차단
-      if (PAID_ONLY_PAGES.includes(pageType)) {
+      if (PAID_ONLY_PAGE_TYPES.has(pageType)) {
         alert("해당 기능은 회원가입 및 로그인 후 이용하실 수 있습니다.");
         router.push('/login');
         return false;
@@ -64,7 +48,7 @@ export const usePoint = () => {
         if (!clientIp) throw new Error("IP 주소를 확인할 수 없습니다.");
 
         // DB에 해당 IP가 오늘 검색했는지 확인
-        const { data: isAllowed, error } = await supabase.rpc('check_guest_limit', { user_ip: clientIp });
+        const { data: isAllowed } = await supabase.rpc('check_guest_limit', { user_ip: clientIp });
 
         if (isAllowed) {
           console.log(`✅ 비회원 1일 1회 무료 검색 통과 (IP: ${clientIp})`);
@@ -92,7 +76,7 @@ export const usePoint = () => {
     // ====================================================================
     // 🌟 2. 로그인 사용자 처리 (매일 5회 무료 검색)
     // ====================================================================
-    if (!PAID_ONLY_PAGES.includes(pageType)) {
+    if (!PAID_ONLY_PAGE_TYPES.has(pageType)) {
       try {
         const res = await fetch('/api/use-free-count', {
           method: 'POST',
@@ -107,6 +91,7 @@ export const usePoint = () => {
             return true; // 회원 5회 무료 통과!
           }
           // success === false && reason === 'exhausted' → 유료 포인트 단계로 계속 진행
+          freeCountExhausted = data.reason === 'exhausted';
         }
         // API 호출 실패(네트워크 오류 등) → 유료 포인트 단계로 계속 진행
       } catch (error) {
@@ -120,20 +105,51 @@ export const usePoint = () => {
     // ====================================================================
     const description = keyword ? `[${keyword}] 검색 (${itemCount}건)` : `${itemCount}건 조회`;
 
-    const { data, error } = await supabase.rpc('deduct_points_dynamic', {
-      p_user_id: userId,
-      p_page_type: pageType,
-      p_item_count: itemCount,
-      p_description: description
-    });
+    let data: DeductionResult | null = null;
+    let deductionError = false;
 
-    if (error || !data || data.success === false) {
+    try {
+      const response = await fetch('/api/points/deduct', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          pageType,
+          itemCount,
+          description,
+        }),
+      });
+      data = (await response.json()) as DeductionResult;
+      deductionError = !response.ok;
+    } catch (error) {
+      console.error('포인트 차감 API 호출 실패:', error);
+      deductionError = true;
+    }
+
+    if (deductionError || !data || data.success === false) {
       const totalRequired = data?.required || fallbackPoints;
+      let remaining = 0;
+
+      // 차감 실패 시에만 실제 잔액을 확인해 안내 문구의 정확성을 보장합니다.
+      const { data: currentProfile } = await supabase
+        .from('profiles')
+        .select('purchased_points, bonus_points')
+        .eq('id', userId)
+        .maybeSingle();
+      if (currentProfile) {
+        remaining = (currentProfile.purchased_points || 0) + (currentProfile.bonus_points || 0);
+        window.dispatchEvent(new CustomEvent('point-balance-updated', {
+          detail: {
+            userId,
+            purchasedPoints: currentProfile.purchased_points || 0,
+            bonusPoints: currentProfile.bonus_points || 0,
+          }
+        }));
+      }
 
       // 🌟 window.confirm 대신 커스텀 알림창 (0P 소진)
       if (typeof window !== 'undefined') {
         window.dispatchEvent(new CustomEvent('show-point-alert', {
-          detail: { level: 0, remaining: 0, required: totalRequired }
+          detail: { level: 0, remaining, required: totalRequired }
         }));
       }
 
@@ -172,6 +188,27 @@ export const usePoint = () => {
 
       if (profile && typeof window !== 'undefined') {
         const remaining = (profile.purchased_points || 0) + (profile.bonus_points || 0);
+        window.dispatchEvent(new CustomEvent('point-balance-updated', {
+          detail: {
+            userId,
+            purchasedPoints: profile.purchased_points || 0,
+            bonusPoints: profile.bonus_points || 0,
+          }
+        }));
+
+        // 무료 횟수 소진 안내는 회원별로 하루 한 번만 표시합니다.
+        // 현재 요청의 포인트 차감이 끝난 뒤 조회한 실제 잔액을 사용합니다.
+        if (freeCountExhausted && remaining > 0) {
+          const today = new Date().toISOString().slice(0, 10);
+          const noticeKey = `free_count_exhausted_notice:${userId}:${today}`;
+          if (!localStorage.getItem(noticeKey)) {
+            localStorage.setItem(noticeKey, 'true');
+            window.dispatchEvent(new CustomEvent('show-point-alert', {
+              detail: { level: -1, remaining, type: 'free-exhausted' }
+            }));
+            return true;
+          }
+        }
         
         // 시스템 설정에서 임계값 가져오기
         const { data: alertData } = await supabase

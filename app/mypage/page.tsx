@@ -33,6 +33,17 @@ const PAGE_META: Record<string, string> = {
   'PLACE_RANK': '플레이스 순위 조회',
 };
 
+interface PointHistoryItem {
+  id: string;
+  created_at: string;
+  change_type: string;
+  change_amount: number;
+  page_type: string;
+  description: string | null;
+  ip_address?: string | null;
+  running_balance: number;
+}
+
 const getPastDate = (months: number) => {
   const d = new Date();
   d.setMonth(d.getMonth() - months);
@@ -51,7 +62,7 @@ function MyPageContent() {
   const [endDate, setEndDate] = useState(getToday());
   const [searchTrigger, setSearchTrigger] = useState(0);
 
-  const [history, setHistory] = useState<any[]>([]);
+  const [history, setHistory] = useState<PointHistoryItem[]>([]);
   const [totalCount, setTotalCount] = useState(0);
   const [loadingHistory, setLoadingHistory] = useState(true);
   const [currentPage, setCurrentPage] = useState(1);
@@ -78,7 +89,9 @@ function MyPageContent() {
     let countQuery = supabase.from('point_history').select('*', { count: 'exact', head: true }).eq('user_id', user?.id);
     if (startDate) countQuery = countQuery.gte('created_at', `${startDate}T00:00:00`);
     if (endDate) countQuery = countQuery.lte('created_at', `${endDate}T23:59:59`);
-    if (activeTab === 'CHARGE') countQuery = countQuery.gt('change_amount', 0);
+    if (activeTab === 'CHARGE') {
+      countQuery = countQuery.gt('change_amount', 0).neq('change_type', 'REFUND');
+    }
     if (activeTab === 'USE') countQuery = countQuery.lt('change_amount', 0);
 
     const { count } = await countQuery;
@@ -94,7 +107,9 @@ function MyPageContent() {
 
     if (startDate) dataQuery = dataQuery.gte('created_at', `${startDate}T00:00:00`);
     if (endDate) dataQuery = dataQuery.lte('created_at', `${endDate}T23:59:59`);
-    if (activeTab === 'CHARGE') dataQuery = dataQuery.gt('change_amount', 0);
+    if (activeTab === 'CHARGE') {
+      dataQuery = dataQuery.gt('change_amount', 0).neq('change_type', 'REFUND');
+    }
     if (activeTab === 'USE') dataQuery = dataQuery.lt('change_amount', 0);
 
     const { data } = await dataQuery;

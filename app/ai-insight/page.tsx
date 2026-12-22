@@ -107,12 +107,10 @@ function AiInsightContent() {
       return;
     }
 
-    // 🔧 Fix #1: 포인트 먼저 차감 후, API 실패 시 롤백
-    let pointDeducted = false;
+    // 포인트 정책 확인 및 차감 후 분석을 시작합니다.
     if (deductPoints) {
       const isPaySuccess = await deductPoints(user.id, 100, 1, `[${keyword}] 검색 (1건)`);
       if (!isPaySuccess) return;
-      pointDeducted = true;
     }
 
     setIsAnalyzing(true);
@@ -135,10 +133,6 @@ function AiInsightContent() {
       }
 
       if (!response.ok) {
-        // 🔧 Fix #1: API 실패 시 포인트 롤백 (환불)
-        if (pointDeducted && deductPoints) {
-          await deductPoints(user.id, -100, 0, `[${keyword}] 분석 실패 포인트 환불`);
-        }
         throw new Error(data?.error || '분석 중 오류가 발생했습니다.');
       }
 

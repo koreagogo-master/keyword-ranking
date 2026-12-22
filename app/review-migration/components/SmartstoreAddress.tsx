@@ -13,6 +13,7 @@ import { useEffect, useState } from 'react';
  */
 
 const STORAGE_VERSION = 1;
+const DEFAULT_SMARTSTORE_URL = 'https://smartstore.naver.com/tmgst';
 
 /** 스토어 ID 형식. 네이버는 영문·숫자·밑줄·하이픈만 허용합니다. */
 const STORE_ID_PATTERN = /^[A-Za-z0-9][A-Za-z0-9_-]{1,39}$/;
@@ -85,21 +86,23 @@ function storageKey(mallId: string): string {
 }
 
 function readStoredUrl(mallId: string): string {
-  if (typeof window === 'undefined') return '';
+  if (typeof window === 'undefined') return DEFAULT_SMARTSTORE_URL;
 
   try {
     const raw = window.localStorage.getItem(storageKey(mallId));
-    if (!raw) return '';
+    if (!raw) return DEFAULT_SMARTSTORE_URL;
 
     const parsed = JSON.parse(raw) as StoredPayload;
-    if (parsed.version !== STORAGE_VERSION || parsed.mallId !== mallId) return '';
-    if (typeof parsed.url !== 'string') return '';
+    if (parsed.version !== STORAGE_VERSION || parsed.mallId !== mallId) {
+      return DEFAULT_SMARTSTORE_URL;
+    }
+    if (typeof parsed.url !== 'string') return DEFAULT_SMARTSTORE_URL;
 
     // 저장된 값도 다시 검증해서 통과한 것만 씁니다.
     const normalized = normalizeSmartstoreUrl(parsed.url);
-    return normalized.ok ? normalized.url : '';
+    return normalized.ok ? normalized.url : DEFAULT_SMARTSTORE_URL;
   } catch {
-    return '';
+    return DEFAULT_SMARTSTORE_URL;
   }
 }
 
@@ -136,6 +139,8 @@ export default function SmartstoreAddress({ mallId, onConfirmedChange }: Smartst
   const [restored] = useState(() => readStoredUrl(mallId));
 
   const [draft, setDraft] = useState(restored);
+  /** 입력을 수정하는 동안에도 마지막으로 저장된 주소는 새 주소를 확정할 때까지 보존합니다. */
+  const [savedUrl, setSavedUrl] = useState(restored);
   /** 새 창으로 열어 눈으로 확인한 주소 */
   const [openedUrl, setOpenedUrl] = useState(restored);
   const [confirmedUrl, setConfirmedUrl] = useState(restored);
@@ -154,13 +159,8 @@ export default function SmartstoreAddress({ mallId, onConfirmedChange }: Smartst
     const nextUrl = normalized.ok ? normalized.url : '';
 
     // 확정한 주소와 달라지면 다시 미확정 상태로 되돌립니다.
-    if (confirmedUrl && nextUrl !== confirmedUrl) {
-      setConfirmedUrl('');
-      writeStoredUrl(mallId, '');
-    }
-    if (openedUrl && nextUrl !== openedUrl) {
-      setOpenedUrl('');
-    }
+    setConfirmedUrl(nextUrl === savedUrl ? savedUrl : '');
+    setOpenedUrl(nextUrl === savedUrl ? savedUrl : '');
   };
 
   const handleOpen = () => {
@@ -184,6 +184,7 @@ export default function SmartstoreAddress({ mallId, onConfirmedChange }: Smartst
 
     setErrorMessage('');
     setDraft(normalized.url);
+    setSavedUrl(normalized.url);
     setConfirmedUrl(normalized.url);
     writeStoredUrl(mallId, normalized.url);
   };

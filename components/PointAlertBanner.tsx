@@ -9,7 +9,7 @@ interface AlertInfo {
   level: number;
   remaining: number;
   required?: number;
-  type?: 'low' | 'mid';
+  type?: 'low' | 'mid' | 'free-exhausted';
 }
 
 export default function PointAlertBanner() {
@@ -30,8 +30,16 @@ export default function PointAlertBanner() {
     return () => window.removeEventListener('show-point-alert', handleAlert);
   }, []);
 
+  useEffect(() => {
+    window.dispatchEvent(new CustomEvent('point-alert-visibility', {
+      detail: { visible: Boolean(alert && visible) },
+    }));
+  }, [alert, visible]);
+
   // 2. 페이지 새로고침/이동 시 잔액을 체크하여 안 닫은 알림창 다시 띄우기
   useEffect(() => {
+    let cancelled = false;
+
     const checkPersistentAlert = async () => {
       if (!profile) return;
       const remaining = (profile.purchased_points || 0) + (profile.bonus_points || 0);
@@ -41,6 +49,8 @@ export default function PointAlertBanner() {
         .from('system_settings')
         .select('*')
         .in('setting_key', ['alert_threshold_low', 'alert_threshold_mid']);
+
+      if (cancelled) return;
         
       let lowThreshold = 500;
       let midThreshold = 1000;
@@ -73,15 +83,19 @@ export default function PointAlertBanner() {
 
     // 만약 현재 알림창이 안 떠있다면 체크해본다. (이미 떠있으면 무시)
     if (!visible && !alert) {
-      checkPersistentAlert();
+      void checkPersistentAlert();
     }
-  }, [profile]); // 프로필(잔액)이 업데이트 될 때마다 체크
+
+    return () => {
+      cancelled = true;
+    };
+  }, [alert, profile, visible]); // 프로필(잔액)이 업데이트 될 때마다 체크
 
   const handleClose = () => {
     setVisible(false);
     
     // 수동으로 닫았으므로 영구적으로(충전 전까지) 안 뜨게 기록
-    if (alert) {
+    if (alert && alert.type !== 'free-exhausted') {
       localStorage.setItem(`point_alert_shown_${alert.level}`, 'true');
     }
 
@@ -93,12 +107,37 @@ export default function PointAlertBanner() {
     router.push('/charge');
   };
 
+  const handleOpenTools = () => {
+    setVisible(false);
+    setAlert(null);
+    window.dispatchEvent(new CustomEvent('open-point-tools'));
+  };
+
   if (!alert) return null;
 
   const isZero = alert.level === 0;
   const isLow = alert.type === 'low';
+  const isFreeExhausted = alert.type === 'free-exhausted';
 
-  const config = isZero
+  const config = isFreeExhausted
+    ? {
+        border: 'border-indigo-200',
+        bg: 'bg-indigo-50',
+        iconBg: 'bg-indigo-100',
+        iconColor: 'text-[#4F46E5]',
+        titleColor: 'text-indigo-900',
+        msgColor: 'text-indigo-700',
+        closeColor: '!text-indigo-800 hover:!text-indigo-900',
+        btnBg: 'bg-[#4F46E5] hover:bg-[#4338CA]',
+        icon: (
+          <svg className="w-5 h-5" fill="none" stroke="currentColor" viewBox="0 0 24 24">
+            <path strokeLinecap="round" strokeLinejoin="round" strokeWidth={2} d="M12 8c-2.21 0-4 1.12-4 2.5S9.79 13 12 13s4 1.12 4 2.5S14.21 18 12 18m0-10c1.48 0 2.77.5 3.46 1.25M12 8V6m0 12v-2m9-4a9 9 0 11-18 0 9 9 0 0118 0z" />
+          </svg>
+        ),
+        title: '무료 이용 횟수를 모두 사용했습니다',
+        message: `이번 이용 후 사용 가능 포인트는 ${alert.remaining.toLocaleString()}P입니다. 이후 이용에는 기존 도구별 포인트 정책이 적용됩니다.`,
+      }
+    : isZero
     ? {
         border: 'border-red-200',
         bg: 'bg-red-50',
@@ -115,7 +154,7 @@ export default function PointAlertBanner() {
         ),
         title: '포인트가 부족합니다',
         message: alert.required 
-          ? `해당 작업을 위해 ${alert.required.toLocaleString()}P 가 필요합니다.` 
+          ? `필요 ${alert.required.toLocaleString()}P · 현재 사용 가능 ${alert.remaining.toLocaleString()}P입니다.`
           : `결제를 위한 잔여 포인트가 부족합니다.`,
       }
     : isLow
@@ -181,13 +220,13 @@ export default function PointAlertBanner() {
         </button>
       </div>
 
-      {/* 충전 버튼 */}
+      {/* 충전 또는 이용 가능 도구 버튼 */}
       <div className="px-4 pb-4">
         <button
-          onClick={handleCharge}
+          onClick={isFreeExhausted ? handleOpenTools : handleCharge}
           className={`w-full py-2.5 rounded-xl text-white text-[13px] font-bold transition-colors flex items-center justify-center gap-1.5 ${config.btnBg}`}
         >
-          포인트 충전하기
+          {isFreeExhausted ? '포인트로 이용 가능한 도구 보기' : '포인트 충전하기'}
           <svg className="w-3.5 h-3.5" fill="none" stroke="currentColor" viewBox="0 0 24 24">
             <path strokeLinecap="round" strokeLinejoin="round" strokeWidth={2.5} d="M9 5l7 7-7 7" />
           </svg>

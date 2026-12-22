@@ -626,12 +626,23 @@ export default function ReviewMigrationPage() {
 
           {/*
             상단 고정 설정 영역 (PC 전용).
-            왼쪽 6(카페24 연결) : 오른쪽 4(스마트스토어 주소) 비율이고,
+            왼쪽 4(스마트스토어 주소) : 오른쪽 6(카페24 연결) 비율이고,
             격자 기본값인 items-stretch로 두 카드의 상단선·하단선을 맞춥니다.
             진행 단계는 이 격자 밖에서 전체 너비를 씁니다.
           */}
-          <div className="grid grid-cols-[6fr_4fr] gap-6 mb-6">
-            {/* 왼쪽 60%: 카페24 연결 */}
+          <div className="grid grid-cols-[4fr_6fr] gap-6 mb-6">
+            {/*
+              왼쪽 40%: 네이버 스마트스토어 주소.
+              확정 URL은 이 페이지에서 들고 있다가 3단계의 상품번호 링크에 넘깁니다.
+              mallId가 바뀌면 저장 값을 새로 읽어야 하므로 key로 다시 마운트합니다.
+            */}
+            <SmartstoreAddress
+              key={cafe24Status?.mallId ?? ''}
+              mallId={cafe24Status?.mallId ?? ''}
+              onConfirmedChange={setSmartstoreUrl}
+            />
+
+            {/* 오른쪽 60%: 카페24 연결 */}
             <section className="min-w-0 bg-[#F6F7FF] p-5 sm:p-6 rounded-lg shadow-sm border border-[#E3E5FF]">
               <h2 className="text-[15px] font-bold text-gray-900 mb-1">카페24 연결</h2>
               <p className="text-[13px] text-gray-500 mb-4 leading-relaxed">
@@ -751,17 +762,6 @@ export default function ReviewMigrationPage() {
                 </div>
               )}
             </section>
-
-            {/*
-              오른쪽 40%: 네이버 스마트스토어 주소.
-              확정 URL은 이 페이지에서 들고 있다가 3단계의 상품번호 링크에 넘깁니다.
-              mallId가 바뀌면 저장 값을 새로 읽어야 하므로 key로 다시 마운트합니다.
-            */}
-            <SmartstoreAddress
-              key={cafe24Status?.mallId ?? ''}
-              mallId={cafe24Status?.mallId ?? ''}
-              onConfirmedChange={setSmartstoreUrl}
-            />
           </div>
 
           {/* 진행 단계 — 가로 4칸, 같은 너비·높이. 판정 로직은 기존과 같습니다. */}
@@ -857,7 +857,17 @@ export default function ReviewMigrationPage() {
 
           {/* 1단계: 엑셀 선택 */}
           <section className="bg-white p-5 sm:p-6 rounded-lg shadow-sm border border-gray-200 mb-8">
-            <h2 className="text-[15px] font-bold text-gray-900 mb-1">1단계. 엑셀 선택</h2>
+            <div className="flex items-center justify-between gap-4 mb-1">
+              <h2 className="text-[15px] font-bold text-gray-900">1단계. 엑셀 선택</h2>
+              <a
+                href="https://sell.smartstore.naver.com/contents/review/search"
+                target="_blank"
+                rel="noopener noreferrer"
+                className="shrink-0 inline-flex items-center justify-center h-9 px-4 rounded-lg bg-[#4F46E5] hover:bg-indigo-700 text-white text-[12px] font-bold transition-colors shadow-sm"
+              >
+                네이버 리뷰 관리 <span aria-hidden="true">↗</span>
+              </a>
+            </div>
             <p className="text-[13px] text-[#4F46E5] mb-1 leading-relaxed">
               <span className="font-semibold">다운로드 경로:</span> 스마트스토어센터 → 문의/리뷰 관리 →
               리뷰관리 → 검색 → 리뷰목록 우측 [엑셀 다운] 클릭

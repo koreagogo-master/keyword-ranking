@@ -3,7 +3,6 @@
 import Sidebar from "@/components/Sidebar";
 import type { Metadata } from "next";
 import localFont from "next/font/local";
-// @ts-ignore
 import "./globals.css";
 import Header from "@/components/Header";
 import MemoSidebar from "@/components/MemoSidebar";
@@ -11,6 +10,7 @@ import Footer from "@/components/Footer";
 import { AuthProvider } from "@/app/contexts/AuthContext";
 import MobileBlocker from "@/components/MobileBlocker";
 import PointAlertBanner from "@/components/PointAlertBanner";
+import BonusPointGuide from "@/components/BonusPointGuide";
 import GuestLimitModal from "@/components/GuestLimitModal";
 import Script from "next/script";
 
@@ -107,6 +107,7 @@ export default function RootLayout({
 
           <MemoSidebar />
           <PointAlertBanner />
+          <BonusPointGuide />
           <GuestLimitModal />
 
           <div className="pt-16 flex-1 bg-gray-50 text-slate-800">
